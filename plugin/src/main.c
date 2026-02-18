@@ -7,7 +7,7 @@
 #include "main.h"
 
 int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset, uintptr_t *addr);
-bool ksceSblACMgrIsPspEmu(SceUID pid);
+int ksceSblACMgrIsPspEmu(SceUID pid);
 
 static SceUID g_thread_uid = -1;
 static bool g_thread_run = true;
@@ -17,6 +17,7 @@ static uint32_t *SceAppMgr_app_list;
 
 static char g_sfo_cache_titleid[TITLEID_LEN] = "";
 static char g_sfo_cache_title[TITLE_LEN] = "";
+static char g_sfo_cache_contentid[CONTENTID_LEN] = "";
 
 static int extract_sfo_title(char *out_title, const char *bubbleid) {
     char sfo_path[128];
@@ -62,10 +63,57 @@ ERR_CLOSE:
     return 0;
 }
 
+static int extract_sfo_contentid(char* out_contentid, const char* bubbleid) {
+    char sfo_path[128];
+    snprintf(sfo_path, 128, "ux0:app/%s/sce_sys/param.sfo", bubbleid);
+    out_contentid[0] = '\0';
+
+    int ret = 0;
+    int fd = ksceIoOpen(sfo_path, SCE_O_RDONLY, 0777);
+    if (fd < 0)
+        return 0;
+
+    sfo_header_t hdr;
+    ret = ksceIoRead(fd, &hdr, sizeof(sfo_header_t));
+    if (ret != sizeof(sfo_header_t) || hdr.magic != 0x46535000)
+        goto ERR_CLOSE;
+
+    sfo_entry_t entry;
+    for (uint32_t i = 0; i < hdr.indexTableEntries; i++) {
+        ret = ksceIoPread(fd, &entry, sizeof(sfo_entry_t),
+            sizeof(sfo_header_t) + sizeof(sfo_entry_t) * i);
+        if (ret != sizeof(sfo_entry_t))
+            goto ERR_CLOSE;
+
+        char key[16];
+        ret = ksceIoPread(fd, key, 15, hdr.keyTableOffset + entry.keyOffset);
+        if (ret < 10)
+            goto ERR_CLOSE;
+        key[ret] = '\0';
+
+        if (strcmp(key, "CONTENT_ID"))
+            continue;
+
+        uint32_t read_len = entry.paramLen < CONTENTID_LEN ? entry.paramLen : CONTENTID_LEN - 1;
+        ret = ksceIoPread(fd, out_contentid, read_len,
+            hdr.dataTableOffset + entry.dataOffset);
+        if (ret != (int)read_len)
+            goto ERR_CLOSE;
+        out_contentid[read_len] = '\0';
+        ksceIoClose(fd);
+        return 1;
+    }
+
+ERR_CLOSE:
+    ksceIoClose(fd);
+    return 0;
+}
+
 // If there's a better way of obtaining foreground app info, please do let me know
-static int get_fg_app(char *out_titleid, char *out_title) {
+static int get_fg_app(char *out_titleid, char *out_title, char *out_contentid) {
     out_titleid[0] = '\0';
     out_title[0] = '\0';
+    out_contentid[0] = '\0';
 
     int ret = ksceKernelLockMutex(*SceAppMgr_mutex_uid, 1, 0);
     if (ret < 0)
@@ -97,7 +145,7 @@ static int get_fg_app(char *out_titleid, char *out_title) {
         // PspEmu launched through Adrenaline
         if (is_pspemu && !strncmp(bubbleid, "PSPEMUCFW", 9)) {
             SceAdrenaline adrenaline;
-            ksceKernelMemcpyUserToKernelForPid(pid, &adrenaline, (uintptr_t)0x73CDE000, sizeof(SceAdrenaline));
+            ksceKernelCopyFromUserProc(pid, &adrenaline, (uintptr_t)0x73CDE000, sizeof(SceAdrenaline));
 
             if (adrenaline.titleid[0] == '\0' || !strncmp(adrenaline.titleid, "XMB", 3)) {
                 snprintf(out_titleid, TITLEID_LEN, "XMB");
@@ -106,6 +154,8 @@ static int get_fg_app(char *out_titleid, char *out_title) {
                 memcpy(out_titleid, adrenaline.titleid, TITLEID_LEN); out_titleid[TITLEID_LEN - 1] = '\0';
                 memcpy(out_title, adrenaline.title, TITLE_LEN); out_title[TITLE_LEN - 1] = '\0';
             }
+
+            out_contentid[0] = '\0';
         }
         // PspEmu launched through custom bubble
         else if (is_pspemu) {
@@ -113,21 +163,36 @@ static int get_fg_app(char *out_titleid, char *out_title) {
             if (!strncmp(g_sfo_cache_titleid, bubbleid, 9)) {
                 snprintf(out_titleid, TITLEID_LEN, "%s", g_sfo_cache_titleid);
                 snprintf(out_title, TITLE_LEN, "%s", g_sfo_cache_title);
+                snprintf(out_contentid, CONTENTID_LEN, "%s", g_sfo_cache_contentid);
             }
             // If not, extract title from SFO
             else {
                 extract_sfo_title(out_title, bubbleid);
+                extract_sfo_contentid(out_contentid, bubbleid);
                 snprintf(out_titleid, TITLEID_LEN, "%s", bubbleid);
 
                 // Update cache
                 memcpy(g_sfo_cache_titleid, out_titleid, TITLEID_LEN);
                 memcpy(g_sfo_cache_title, out_title, TITLE_LEN);
+                memcpy(g_sfo_cache_contentid, out_contentid, CONTENTID_LEN);
             }
         }
         // PSVita game/app
         else {
             snprintf(out_titleid, TITLEID_LEN, "%s", titleid);
             snprintf(out_title, TITLE_LEN, "%s", (const char *)(APP_LIST_GET_TITLE(pcurrent)));
+
+            // Get content id from sfo
+            if (!strncmp(g_sfo_cache_titleid, titleid, TITLEID_LEN)) {
+                snprintf(out_contentid, CONTENTID_LEN, "%s", g_sfo_cache_contentid);
+            }
+            else {
+                extract_sfo_contentid(out_contentid, titleid);
+
+                memcpy(g_sfo_cache_titleid, out_titleid, TITLEID_LEN);
+                memcpy(g_sfo_cache_title, out_title, TITLE_LEN);
+                memcpy(g_sfo_cache_contentid, out_contentid, CONTENTID_LEN);
+            }
         }
 
         ksceKernelUnlockMutex(*SceAppMgr_mutex_uid, 1);
@@ -176,7 +241,7 @@ static int vitapresence_thread(SceSize args, void *argp) {
                 break;
 
             presence_data.magic = 0xCAFECAFE;
-            presence_data.index = get_fg_app(presence_data.titleid, presence_data.title);
+            presence_data.index = get_fg_app(presence_data.titleid, presence_data.title, presence_data.contentid);
 
             ret = ksceNetSend(client_sockfd, &presence_data, sizeof(vitapresence_data_t), 0);
             ksceNetSocketClose(client_sockfd);
