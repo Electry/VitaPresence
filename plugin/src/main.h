@@ -12,6 +12,7 @@
 
 #define TITLEID_LEN 10
 #define TITLE_LEN   128
+#define CONTENTID_LEN   37
 
 typedef enum {
     APP_RUNNING = 2,
@@ -23,6 +24,7 @@ typedef struct {
     int index;
     char titleid[TITLEID_LEN];
     char title[TITLE_LEN];
+	char contentid[CONTENTID_LEN];
 } vitapresence_data_t;
 
 typedef struct {
